@@ -165,6 +165,7 @@ Connection
   fortivpn toggle [profile]    Connect when down, disconnect when up
   fortivpn status [--json]     Profile, tunnel address, uptime
   fortivpn is-up               Exit 0 while the tunnel is up
+  fortivpn conflicts           VPN routes that overlap local networks or Docker pools
   fortivpn log [profile]       Read the handshake log of the last attempt
 
 Profiles  (~/.config/fortivpn/profiles/<name>.conf, mode 600)
@@ -258,6 +259,38 @@ To inspect the live resolver state:
 resolvectl status fortivpn0
 resolvectl query dataflow.unimedsc.coop.br
 ```
+
+## Route conflicts
+
+The gateway decides which networks go through the tunnel, and pushes them at
+connect time. When one of them is also a network on this machine, the kernel
+picks one of the two routes and traffic for the overlap silently goes the
+wrong way. Docker is the usual cause: its default address pools (the
+172.17–31 /16s and 192.168.0.0/16) are ranges corporate networks like to use.
+
+Right after connecting, the plugin compares the tunnel's routes against the
+networks directly connected on other interfaces (`docker0`, `br-*`,
+`virbr*`, the LAN) and against the pools Docker may allocate new networks
+from. It warns about each overlap and sends a notification. Re-run the check
+any time while connected:
+
+```bash
+fortivpn conflicts
+```
+
+The fix belongs on the local side, since the gateway's routes are not yours to
+change. For Docker, move its ranges outside the VPN's in
+`/etc/docker/daemon.json`, restart Docker, and recreate existing networks
+(`docker compose down && docker compose up -d`, or `docker network prune`):
+
+```json
+{
+  "bip": "172.17.0.1/16",
+  "default-address-pools": [{ "base": "192.168.240.0/20", "size": 24 }]
+}
+```
+
+Pick ranges that `fortivpn conflicts` reports as free for your gateway.
 
 ## The sudo password
 

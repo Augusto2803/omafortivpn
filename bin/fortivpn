@@ -275,6 +275,105 @@ set_dns_routing_domains() {
   rm -f "$tmp"
 }
 
+# ---------------------------------------------------------------- route conflicts
+
+# The gateway decides which networks go through the tunnel, and it only says
+# so at connect time, so this can only be checked once the tunnel is up. A
+# prefix it pushes that is also a directly connected network on this machine
+# (a Docker bridge, a libvirt network, the LAN) leaves the kernel to pick one
+# of the two, and traffic for the overlap silently goes the wrong way. Docker
+# is the usual offender: its default pools are exactly the 172.17-31 /16s and
+# 192.168.0.0/16 that corporate networks like to use.
+DOCKER_DAEMON_JSON=/etc/docker/daemon.json
+DOCKER_DEFAULT_POOLS=(172.17.0.0/16 172.18.0.0/15 172.20.0.0/14 172.24.0.0/13 192.168.0.0/16)
+
+# Dotted quad into REPLY as an integer; no subshell, it runs per route pair.
+ipv4_int() {
+  local -a o
+  IFS=. read -ra o <<<"$1"
+  REPLY=$(((10#${o[0]} << 24) | (10#${o[1]} << 16) | (10#${o[2]} << 8) | 10#${o[3]}))
+}
+
+# Succeeds when two IPv4 prefixes share an address: masked to the shorter of
+# the two prefix lengths, both name the same network. A bare address is a /32.
+cidrs_overlap() {
+  local a=$1 b=$2 pa=32 pb=32 p mask na
+  [[ $a == */* ]] && pa=${a#*/}
+  [[ $b == */* ]] && pb=${b#*/}
+  p=$((pa < pb ? pa : pb))
+  mask=$((p ? (0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF : 0))
+  ipv4_int "${a%/*}"; na=$REPLY
+  ipv4_int "${b%/*}"
+  (((na & mask) == (REPLY & mask)))
+}
+
+# The pools Docker allocates new networks from: daemon.json's when it sets
+# them, Docker's built-in ones when it does not. Nothing when Docker is not
+# installed, or when daemon.json cannot be read, since then nobody knows.
+docker_pools() {
+  local pools
+  [[ -e $DOCKER_DAEMON_JSON ]] || command -v docker >/dev/null || return 0
+  if [[ -e $DOCKER_DAEMON_JSON ]]; then
+    [[ -r $DOCKER_DAEMON_JSON ]] && command -v jq >/dev/null || return 0
+    pools=$(jq -r '(.["default-address-pools"] // [])[].base' "$DOCKER_DAEMON_JSON" 2>/dev/null) || return 0
+    [[ -n $pools ]] && { printf '%s\n' "$pools"; return 0; }
+  fi
+  printf '%s\n' "${DOCKER_DEFAULT_POOLS[@]}"
+}
+
+# One "vpn-prefix other-prefix where" line per overlap, where is the other
+# interface, or docker-pool. Routes through a gateway (`via`) are left out:
+# the host route openfortivpn pins to the VPN gateway itself is one of them,
+# and it is meant to sit inside a tunnelled prefix.
+route_conflicts() {
+  local vpn other where entry
+  local -a vpn_routes=() others=()
+  mapfile -t vpn_routes < <(ip -4 -o route show dev "$IFNAME" 2>/dev/null | awk '$1 ~ /^[0-9]/ { print $1 }')
+  ((${#vpn_routes[@]})) || return 0
+  mapfile -t others < <(
+    ip -4 -o route show 2>/dev/null | awk -v ifname="$IFNAME" '
+      $1 ~ /^[0-9]/ && !/ via / {
+        for (i = 2; i < NF; i++) if ($i == "dev") { if ($(i + 1) != ifname) print $1, $(i + 1); break }
+      }'
+    docker_pools | sed 's/$/ docker-pool/'
+  )
+  for entry in "${others[@]}"; do
+    read -r other where <<<"$entry"
+    for vpn in "${vpn_routes[@]}"; do
+      cidrs_overlap "$vpn" "$other" && printf '%s %s %s\n' "$vpn" "$other" "$where"
+    done
+  done
+  return 0
+}
+
+# Warns about each overlap and fails when there was any. The connect window
+# closes on success, so the notification is what is left to read.
+warn_route_conflicts() {
+  local vpn other where count=0
+  local -a pooled=()
+  while read -r vpn other where; do
+    ((count++))
+    if [[ $where == docker-pool ]]; then
+      [[ " ${pooled[*]} " == *" $vpn "* ]] || pooled+=("$vpn")
+    elif [[ $where == docker0 || $where == br-* ]]; then
+      warn "VPN route $vpn overlaps Docker network $other on $where; move it outside the VPN's ranges (bip / default-address-pools in $DOCKER_DAEMON_JSON), then recreate the network"
+    else
+      warn "VPN route $vpn overlaps $other on $where; traffic for the overlap may not go through the VPN"
+    fi
+  done < <(route_conflicts)
+  ((${#pooled[@]})) &&
+    warn "Docker can allocate new networks over VPN routes (${pooled[*]}); set default-address-pools in $DOCKER_DAEMON_JSON to a range outside them"
+  ((count == 0)) && return 0
+  notify "Some VPN routes overlap local or Docker networks; see: fortivpn conflicts"
+  return 1
+}
+
+cmd_conflicts() {
+  cmd_is_up || die "not connected: the VPN's routes are only known once the gateway has pushed them"
+  warn_route_conflicts || return 1
+  note "No VPN route overlaps a local network or a Docker address pool"
+}
+
 
 # ---------------------------------------------------------------- root-bound profile
 
@@ -653,6 +752,7 @@ cmd_run() {
 
   if cmd_is_up; then
     sync_dns_routing_domains "$conf"
+    warn_route_conflicts
     announce "Connected to $profile"
     return 0
   fi
@@ -1122,6 +1222,7 @@ Connection
   fortivpn toggle [profile]    Connect when down, disconnect when up
   fortivpn status [--json]     Profile, tunnel address, uptime
   fortivpn is-up               Exit 0 while the tunnel is up
+  fortivpn conflicts           VPN routes that overlap local networks or Docker pools
   fortivpn log [profile]       Read the handshake log of the last attempt
 
 The handshake is logged to ~/.local/state/fortivpn/<profile>.log.
@@ -1154,6 +1255,7 @@ case "${1:-status}" in
   status) shift; cmd_status "$@" ;;
   log) shift; cmd_log "$@" ;;
   is-up) cmd_is_up ;;
+  conflicts) cmd_conflicts ;;
   up | connect) shift; cmd_up "$@" ;;
   down | disconnect) cmd_down ;;
   toggle) shift; cmd_toggle "$@" ;;
